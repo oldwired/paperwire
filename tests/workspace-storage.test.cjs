@@ -80,17 +80,52 @@ test('second window is read-only; explicit takeover loads the latest workspace a
   await other.page.reload();assert.equal(await other.run('items[0].x'),210);assert.equal((await owner(other.run)).writable,true);
 }));
 
-test('corrupt snapshots are preserved read-only and can be downloaded before explicit recovery',async()=>app(async({page,run})=>{
+test('corrupt snapshots recover once, even with a second recovery window open',async()=>app(async({page,run,open})=>{
   await seed(run);const corrupt={version:1,revision:'broken',workspace:{tabs:[{id:'broken',name:'Broken',document:{items:[{type:'unknown'}]}}],activeId:'broken'}};
   await run(`(async()=>{const db=await openWorkspaceDatabase();await new Promise((resolve,reject)=>{const tx=db.transaction('workspaces','readwrite');tx.objectStore('workspaces').put(${JSON.stringify(corrupt)},WORKSPACE_STORAGE_KEY);tx.oncomplete=resolve;tx.onabort=reject;});})()`);
   await page.reload();assert.equal((await owner(run)).protected,true);assert.equal((await owner(run)).writable,false);
   assert.deepEqual(await saved(run),corrupt);await run('save()');assert.deepEqual(await saved(run),corrupt);
   const downloadPromise=page.waitForEvent('download');await page.locator('#downloadWorkspaceRecovery').click();
   const download=await downloadPromise;assert.deepEqual(JSON.parse(fs.readFileSync(await download.path(),'utf8')),corrupt);
+  const stale=await open();
+  assert.equal((await owner(stale.run)).protected,true);
   await page.locator('#resetWorkspaceRecovery').click();await page.waitForFunction(()=>__test.run('workspaceStorage.writable && !workspaceStorage.protected && !workspaceStorage.job'));
   assert.equal((await saved(run)).workspace.tabs[0].document.items.length,0);
-  const recovery=await run(`(async()=>{const db=await openWorkspaceDatabase();return new Promise(resolve=>{const tx=db.transaction('recovery'),request=tx.objectStore('recovery').getAll();tx.oncomplete=()=>resolve(request.result);});})()`);
+  await seed(run,370);const repaired=await saved(run);
+  await stale.run('resetWorkspaceRecovery()');
+  assert.equal((await owner(run)).writable,true,'a stale reset cannot evict the working editor');
+  assert.deepEqual(await saved(stale.run),repaired);
+  await page.close();
+  await stale.run('resetWorkspaceRecovery()');
+  assert.deepEqual(await saved(stale.run),repaired,'the persisted revision is checked after the editor closes');
+  const recovery=await stale.run(`(async()=>{const db=await openWorkspaceDatabase();return new Promise(resolve=>{const tx=db.transaction('recovery'),request=tx.objectStore('recovery').getAll();tx.oncomplete=()=>resolve(request.result);});})()`);
   assert.deepEqual(recovery,[corrupt]);
+  await stale.page.reload();assert.equal(await stale.run('items[0].x'),370);
+}));
+
+test('the object limit blocks additions before history and preserves older oversized autosaves',async()=>app(async({page,run})=>{
+  await run(`items=Array.from({length:4999},(_,i)=>({...${JSON.stringify(box)},uid:'box-'+i}));
+    setTool('select');selection=[0];duplicateSelection();persistWorkspace()`);
+  assert.equal(await run('items.length'),5000);
+  const before=await run('({history:undoStack.length,revision:workspaceStorage.revision})');
+  await page.keyboard.press('Control+d');
+  assert.match(await page.locator('#toast').textContent(),/5000/);
+  await run(`placeTable(30,40);pasteObjectPayload(JSON.stringify({app:'SimpleCanvas',kind:'objects',version:6,items:[items[0]]}));persistWorkspace()`);
+  assert.match(await page.locator('#toast').textContent(),/5000/);
+  assert.deepEqual(await run('({history:undoStack.length,revision:workspaceStorage.revision})'),before);
+  await page.reload();assert.equal(await run('items.length'),5000);
+  // Simulate a v1.0.0 snapshot saved after one additional object was inserted.
+  await run(`(async()=>{
+    const record=await readSavedWorkspace(),list=record.workspace.tabs[0].document.items;
+    list.push({...list[0],uid:'extra'});
+    const db=await openWorkspaceDatabase(),tx=db.transaction('workspaces','readwrite');
+    tx.objectStore('workspaces').put(record,WORKSPACE_STORAGE_KEY);
+    await new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onabort=reject;});
+  })()`);
+  await page.reload();assert.equal(await run('items.length'),5001);
+  assert.equal((await owner(run)).writable,true);
+  await run("setTool('select');selection=[5000];deleteSelected();persistWorkspace()");
+  await page.reload();assert.equal(await run('items.length'),5000);
 }));
 
 test('malformed legacy storage is preserved instead of replaced with a blank autosave',async()=>app(async({page,run})=>{
@@ -154,6 +189,7 @@ for(const operation of ['resume','takeover','retry','recovery']){
       window.claimCalls=0;window.originalClaim=claimWorkspaceOwnership;
       claimWorkspaceOwnership=(...args)=>{claimCalls++;return window.pendingClaim=originalClaim(...args);};
       workspaceStorage.job=window.pendingSave=new Promise(resolve=>window.finishPendingSave=()=>{workspaceStorage.job=null;resolve(true);});
+      ${operation==='recovery'?'workspaceStorage.protected=true;workspaceStorage.raw={revision:"damaged"};':''}
       ${operation==='resume'?"window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));":
         `window.pendingOperation=${{takeover:'takeWorkspaceOwnership',retry:'retryWorkspaceStorage',recovery:'resetWorkspaceRecovery'}[operation]}();`}
       undefined

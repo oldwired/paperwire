@@ -132,6 +132,22 @@ test('copy/paste keeps editable objects before the PNG fallback without internal
   await run('redo()');assert.equal(await run('items.length'),4);
 }, {origin:'http://localhost:8874'}));
 
+test('pasting into the tab name field leaves the canvas and its history alone',async()=>app(async({page,run})=>{
+  await run(`items=[${JSON.stringify(rectangle())}];setTool('select');selection=[0];copySelection();void renameTab(activeTabId);save()`);
+  const input=page.locator('#libraryNameInput');
+  await input.waitFor({state:'visible'});
+  const before=await savedWorkspace(run);
+  for(const text of ['Replacement name',JSON.stringify({app:'SimpleCanvas',kind:'objects',version:6,items:[rectangle()]})]){
+    const allowed=await input.evaluate((field,text)=>{
+      const clipboardData=new DataTransfer();clipboardData.setData('text/plain',text);
+      return field.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData}));
+    },text);
+    assert.equal(allowed,true,'the field retains the default paste action');
+  }
+  assert.equal(await run('items.length'),1);assert.equal(await run('undoStack.length'),0);
+  assert.deepEqual(await savedWorkspace(run),before);
+}));
+
 test('structured clipboard validates objects and preserves conflicting image assets through undo', async () => app(async ({page,run}) => {
   const fixture=await run(`
     const c=document.createElement('canvas');c.width=c.height=20;const cx=c.getContext('2d');

@@ -38,6 +38,25 @@ for(const selected of [false,true])test('overlapping text opens on '+(selected?'
   assert.equal(await run('undoStack.length'),1);await run('undo()');assert.deepEqual(await run('items'),scene);
 }));
 
+test('autosave includes focused text, table cells and new labels without committing live edits',()=>app(async({page,run})=>{
+  const table={...rect('table'),type:'table',rows:1,cols:1,texts:[['old']]};
+  await seed(run,[text('label'),table]);await run('save()');
+  const input=page.locator('#textInput');
+  await run('openText(0)');await input.fill('Revised');
+  await run('persistWorkspace()');
+  assert.equal(await run('items[0].text'),'Edit this label');
+  assert.equal(await run('undoStack.length'),0);
+  await page.reload();assert.equal(await run('items[0].text'),'Revised');
+  await run('openText(1,null,null,{r:0,c:0})');await input.fill('updated cell');
+  await run('persistWorkspace()');
+  assert.equal(await run('items[1].texts[0][0]'),'old');
+  await page.reload();assert.equal(await run('items[1].texts[0][0]'),'updated cell');
+  await run("openText(null,{x:200,y:300,w:160,h:60},{color:'#334155',size:2,strokeOn:true})");
+  await input.fill('New label');await run('persistWorkspace()');
+  assert.equal(await run('items.length'),2);
+  await page.reload();assert.deepEqual(await run('items.map(it=>it.text||it.type)'),['Revised','table','New label']);
+}));
+
 test('single clicks cycle behind text, a drag moves the selected layer, and a covered text still opens',()=>app(async({page,run})=>{
   const scene=[rect('bottom'),text('label'),rect('top')];await seed(run,scene);
   for(const uid of ['top','label','bottom','top','label']){await click(page);assert.deepEqual(await run('selectedUids()'),[uid]);}

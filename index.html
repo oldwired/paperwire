@@ -1736,6 +1736,12 @@
   // just a minimal/stripped script.
   const MAX_ITEMS = 5000, MAX_POINTS = 20000, MAX_TEXT = 2000, MAX_SCRIPT = 64000, MAX_STATE_JSON = 4000;
   const MAX_IMAGE_BYTES=16*1024*1024,MAX_SCENE_IMAGE_BYTES=64*1024*1024,MAX_ENTRY_NAME=120;
+  const ITEM_LIMIT_MESSAGE='A sketch can contain at most '+MAX_ITEMS+' objects. Remove objects or start another sketch.';
+  function canAddItems(count=1,list=items){
+    if(count<=0 || list.length+count<=MAX_ITEMS)return true;
+    toast(ITEM_LIMIT_MESSAGE);
+    return false;
+  }
   function imageDataBytes(src){
     const comma=typeof src==='string'?src.indexOf(','):-1;
     return comma<0?0:Math.max(0,Math.floor((src.length-comma-1)*3/4)-(src.endsWith('==')?2:src.endsWith('=')?1:0));
@@ -1939,7 +1945,7 @@
   }
   // -> {items, assets, dropped}: the validated scene, only the assets it references, and how many
   // objects were unreadable. Never touches live state.
-  function normalizeScene(rawItems, rawAssets, version, rawDatasets){
+  function normalizeScene(rawItems, rawAssets, version, rawDatasets, maxItems=MAX_ITEMS){
     checkSceneImageBudget(Array.isArray(rawItems)?rawItems:[],rawAssets);
     const dataPool=normalizeDatasets(rawDatasets);
     const assetsIn = (rawAssets && typeof rawAssets === 'object') ? rawAssets : {};
@@ -1948,7 +1954,7 @@
     const brokenGroups = new Set();
     for(const raw of (Array.isArray(rawItems) ? rawItems : [])){
       if(raw && raw.mode === 'eraser') continue;          // legacy white-stroke "erasers"
-      const it = out.length < MAX_ITEMS ? normalizeItem(raw, assetsIn) : null;
+      const it = out.length < maxItems ? normalizeItem(raw, assetsIn) : null;
       if(it) out.push(it);
       else { dropped++; if(raw && typeof raw.group === 'string') brokenGroups.add(raw.group); }
     }
@@ -2196,7 +2202,12 @@
     });
   }
   function workspaceSnapshot(){
-    const entries=tabs.map(tab=>({id:tab.id,name:tab.name,document:documentForFile(tabDocument(tab.id))}));
+    const entries=tabs.map(tab=>{
+      const doc=tabDocument(tab.id);
+      const snapshot=tab.id===activeTabId && textInput.style.display==='block'
+        ?{...doc,items:itemsWithTextDraft(doc.items)}:doc;
+      return {id:tab.id,name:tab.name,document:documentForFile(snapshot)};
+    });
     const packed=packSmartScriptLists(entries.map(tab=>tab.document.items));
     return {tabs:entries.map((tab,index)=>({...tab,document:{...tab.document,items:packed.lists[index]}})),activeId:activeTabId,
       ...(Object.keys(packed.scripts).length?{scripts:packed.scripts}:{})};
@@ -2211,7 +2222,9 @@
         throw new Error('A saved sketch is not readable');
       seen.add(tab.id);const raw=tab.document;
       if(raw.version>FORMAT_VERSION)throw new Error('The saved sketch uses a newer file format');
-      const scene=normalizeScene(restored[index],raw.assets,raw.version,raw.datasets);
+      // Older editors could save more than MAX_ITEMS. Restore all of that work
+      // and allow edits/deletions, while preventing further growth.
+      const scene=normalizeScene(restored[index],raw.assets,raw.version,raw.datasets,raw.items.length);
       if(scene.dropped || scene.ungrouped)throw new Error('A saved sketch contains unreadable objects');
       documents.set(tab.id,makeDocument(scene.items,scene.assets,raw.ui,scene.datasets));list.push({id:tab.id,name:normalizedSketchName(tab.name)});
     }
@@ -2466,25 +2479,42 @@
     const a=document.createElement('a');a.href=url;a.download='paperwire-recovery.json';a.click();URL.revokeObjectURL(url);
   }
   async function resetWorkspaceRecovery(){
+    const button=document.getElementById('resetWorkspaceRecovery');
+    if(!workspaceStorage.protected || workspaceStorage.raw==null || button.disabled)return;
     const epoch=workspaceStorage.claimEpoch,current=()=>workspaceStorage.claimEpoch===epoch;
+    const original=workspaceStorage.raw;
     if(!confirm('Start with a blank workspace? The unreadable saved data will be kept as a recovery copy in this browser.'))return;
+    button.disabled=true;
     try{
       await workspaceStorage.job;if(!current())return;
-      const token=await claimWorkspaceOwnership(true);if(!current() || !token)return;
+      // A stale recovery prompt never takes the lock from a live editor.
+      const token=await claimWorkspaceOwnership();if(!current())return;
+      if(!token)throw new Error('Another window is editing this workspace. Reload to see its latest save.');
       const db=await openWorkspaceDatabase();if(!current() || !workspaceClaimCurrent(token))return;
+      const id=newTabId(),revision=newWorkspaceToken();
+      const blank={tabs:[{id,name:'Sketch 1',document:documentForFile(makeDocument())}],activeId:id};
       await new Promise((resolve,reject)=>{
         const tx=db.transaction(['workspaces','owners','recovery'],'readwrite'),store=tx.objectStore('workspaces'),owner=tx.objectStore('owners').get(WORKSPACE_STORAGE_KEY),get=store.get(WORKSPACE_STORAGE_KEY);
         let failure=null;
         get.onsuccess=()=>{try{
-          if(!workspaceClaimCurrent(token) || owner.result?.token!==token){tx.abort();return;}
-          tx.objectStore('recovery').put(get.result||workspaceStorage.raw,WORKSPACE_STORAGE_KEY+':'+Date.now());store.delete(WORKSPACE_STORAGE_KEY);
+          if(!workspaceClaimCurrent(token) || owner.result?.token!==token)throw new Error('Workspace ownership changed. Reload before recovery.');
+          // A second window may already have recovered, saved and closed.
+          // Legacy recovery starts without any IndexedDB workspace at all.
+          const unchanged=Object.hasOwn(original,'legacyIndex') ? get.result===undefined :
+            get.result?.revision===original.revision && JSON.stringify(get.result)===JSON.stringify(original);
+          if(!unchanged)throw new Error('The saved workspace changed. Reload to see its latest save.');
+          tx.objectStore('recovery').put(original,WORKSPACE_STORAGE_KEY+':'+Date.now());
+          store.put({version:1,revision,workspace:blank},WORKSPACE_STORAGE_KEY);
         }catch(error){failure=error;try{tx.abort();}catch{}}};
         tx.oncomplete=resolve;tx.onabort=()=>reject(failure||tx.error||new Error('Could not preserve recovery data'));tx.onerror=()=>{};
       });
       if(!current() || !workspaceClaimCurrent(token))return;
-      workspaceStorage.protected=false;workspaceStorage.raw=null;workspaceStorage.revision=null;workspaceStorage.error='';workspaceStorage.writable=true;
-      installBlankWorkspace();enterTab(activeTabId);tabListDirty=true;workspaceStorage.edit++;await save();workspaceStorageNotice();
-    }catch(error){if(current())loseWorkspaceOwnership(error.message);}
+      workspaceStorage.protected=false;workspaceStorage.raw=null;workspaceStorage.revision=revision;workspaceStorage.error='';workspaceStorage.writable=true;
+      installStoredWorkspace(decodeStoredWorkspace({version:1,revision,workspace:blank}));
+      enterTab(activeTabId);workspaceStorageNotice();
+    }catch(error){
+      if(current()){loseWorkspaceOwnership(error.message);toast(error.message);}
+    }finally{button.disabled=false;}
   }
   function releaseWorkspaceOwnership(){
     workspaceStorage.claimEpoch++;
@@ -8790,7 +8820,7 @@ self.onmessage = function(e){
         bakeGroupRotation(it.group);
         res = splitPath(it, x, y, r);
       }
-      if(res){ items.splice(i, 1, ...res); removed = true; }
+      if(res && canAddItems(res.length-1)){ items.splice(i, 1, ...res); removed = true; }
     }
     // Splitting may change the group's pivot, but must retain its local resize frame.
     for(const [group,rotation] of rotations)unbakeGroupRotation(group,rotation);
@@ -8839,11 +8869,12 @@ self.onmessage = function(e){
     if(itemsInGroup(g).length) unbakeGroupRotation(g, rot);
   }
   // Same fold-in/fold-out around one immediate change to group g's members (a delete, a text commit).
-  function withGroupBaked(g, fn){
-    const rot = g!=null ? groupRotationOf(g) : 0;
-    if(rot) bakeGroupRotation(g);
+  function withGroupBaked(g, fn, list=items){
+    const members=g==null?[]:list.filter(it=>it.group===g);
+    const rot=members[0]?.groupRotation;
+    if(rot)bakeGroupRotationLocal(members);
     try{fn();}
-    finally{if(rot && itemsInGroup(g).length) unbakeGroupRotation(g, rot);}
+    finally{if(rot)unbakeMembers(list.filter(it=>it.group===g),rot);}
   }
   // Leave the mode. Whatever member(s) were individually picked re-expand to their whole group, so
   // nothing is left half-selected (one member in `selection` while the group draws as a whole).
@@ -11820,7 +11851,7 @@ safe-buffer/index.js:
       openText(null, box, draftStyle);
       return;
     }
-    if(keep){ items.push(current); current=null; commitHistory(); }
+    if(keep && canAddItems()){ items.push(current); current=null; commitHistory(); }
     else {
       current=null; historyBefore=null;
       if(clickWithoutDrag){
@@ -11850,6 +11881,7 @@ safe-buffer/index.js:
     return {r,c};
   }
   function openText(editIdx, box, draftStyle, cell){
+    if(editIdx==null && !canAddItems()){render();return;}
     editingTextIdx = editIdx;
     editingCell = cell || null;
     const existing = editIdx!=null ? items[editIdx] : null;
@@ -11868,7 +11900,7 @@ safe-buffer/index.js:
       family = familyOf(existing); fontSize = fontPxOf(existing);
       align = existing.align || 'center';
     } else {
-      textBox = box; textDraft = draftStyle;
+      textBox = box; textDraft = {...draftStyle,uid:newUid()};
       value = ''; color = (draftStyle && draftStyle.textColor) || ui.textColor;
       family = ui.fontFamily; fontSize = ui.fontSize;
       align = 'center';
@@ -11939,6 +11971,7 @@ safe-buffer/index.js:
 
   // ---------- table tool: click to place, sized so a cell comfortably fits sample text at the current font size ----------
   function placeTable(x,y){
+    if(!canAddItems())return;
     ctx.save();
     ctx.font = fontStr(ui.fontFamily, ui.fontSize);
     const tw = ctx.measureText('hello world').width;
@@ -12059,32 +12092,40 @@ safe-buffer/index.js:
     render();
     toast('"' + name + '" added');
   }
+  // Apply the same edit to a detached autosave or to the live scene on commit.
+  // Typing keeps native textarea Undo and creates only one canvas history entry.
+  function applyTextValue(list,val){
+    const idx=editingTextIdx;
+    if(idx!=null && editingCell){
+      const {r,c}=editingCell,it=list[idx];
+      it.texts??=[];it.texts[r]??=[];
+      it.texts[r][c]=val;
+    }else if(idx!=null){
+      if(val)list[idx].text=val;
+      else withGroupBaked(list[idx].group,()=>list.splice(idx,1),list);
+    }else if(val && textBox && textDraft){
+      list.push({type:'text',uid:textDraft.uid,text:val,...textBox,
+        color:textDraft.color,fill:textDraft.fill,fillColor:textDraft.fillColor,strokeOn:textDraft.strokeOn,
+        size:textDraft.size,dash:textDraft.dash,textColor:textDraft.textColor || ui.textColor,
+        fontFamily:ui.fontFamily,fontSize:ui.fontSize,font:fontStr(ui.fontFamily,ui.fontSize)});
+    }
+  }
+  function itemsWithTextDraft(list){
+    const val=textInput.value.trim(),idx=editingTextIdx;
+    // Deleting a label also moves the pivot of its rotated group.
+    const group=idx!=null && !editingCell && !val ? list[idx].group : null;
+    const copy=list.map((it,i)=>i===idx || (group!=null && it.group===group)?clone(it):it);
+    applyTextValue(copy,val);
+    return copy;
+  }
   function commitText(){
-    const val = textInput.value.trim();
+    if(textInput.style.display!=='block')return;
+    const val=textInput.value.trim(),idx=editingTextIdx;
     textInput.style.display='none';
-    if(editingTextIdx!=null && editingCell){
-      const idx = editingTextIdx, {r,c} = editingCell;
-      const it = items[idx];
+    if(idx!=null || (val && textBox && textDraft && canAddItems())){
       beginHistory();
-      if(!it.texts) it.texts = [];
-      if(!it.texts[r]) it.texts[r] = [];
-      it.texts[r][c] = val;   // an empty cell is fine — it just clears that cell, unlike a plain text item
-      commitHistory();
-    } else if(editingTextIdx!=null){
-      const idx = editingTextIdx;
-      beginHistory();
-      if(val){ items[idx].text = val; }
-      else {
-        withGroupBaked(items[idx].group, ()=>items.splice(idx,1));   // removing a member moves its group's pivot
-        selection = selection.filter(i=>i!==idx).map(i=>i>idx?i-1:i);
-      }
-      commitHistory();
-    } else if(val && textBox && textDraft){
-      beginHistory();
-      items.push({ type:'text', text:val, x:textBox.x, y:textBox.y, w:textBox.w, h:textBox.h,
-                   color:textDraft.color, fill:textDraft.fill, fillColor:textDraft.fillColor, strokeOn:textDraft.strokeOn, size:textDraft.size, dash:textDraft.dash,
-                   textColor:textDraft.textColor || ui.textColor,
-                   fontFamily:ui.fontFamily, fontSize:ui.fontSize, font:fontStr(ui.fontFamily, ui.fontSize) });
+      applyTextValue(items,val);
+      if(idx!=null && !editingCell && !val)selection=selection.filter(i=>i!==idx).map(i=>i>idx?i-1:i);
       commitHistory();
     }
     textBox=null; textDraft=null; editingTextIdx=null; editingCell=null; render();
@@ -12100,7 +12141,7 @@ safe-buffer/index.js:
     e.stopPropagation();
   });
   textInput.addEventListener('blur', commitText);
-  textInput.addEventListener('input', fitTextInputSize);
+  textInput.addEventListener('input',()=>{fitTextInputSize();save();});
 
   // ---------- polygon tool: click to add vertices, close on the start point / Enter / the Finish button ----------
   // With a mouse a vertex lands on the press, and the rubber-band edge follows the hover. A finger has
@@ -12152,6 +12193,7 @@ safe-buffer/index.js:
     if(!polyDraft) return;
     const minPts = closed ? 3 : 2;
     if(polyDraft.points.length<minPts){ toast(closed ? 'Add at least 3 points first' : 'Add at least 2 points first'); return; }
+    if(!canAddItems()){cancelPolygon();return;}
     items.push({ type:'polygon', color:polyDraft.color, size:polyDraft.size, strokeOn:polyDraft.strokeOn, fill:polyDraft.fill,
                  fillColor:polyDraft.fillColor, dash:polyDraft.dash, closed, points:polyDraft.points.map(p=>({x:p.x,y:p.y})) });
     selection = [items.length-1];
@@ -12179,13 +12221,24 @@ safe-buffer/index.js:
   polyCancelBtn.addEventListener('click', cancelPolygon);
 
   // ---------- images (insert / paste / drop) ----------
-  function importImage(srcURL, place, tabId=activeTabId){
-    if(runPreview || !workspaceStorage.writable)return;
+  // The tab ID survives Import sketch. The scene array survives ordinary saves
+  // and tab switches, but a replacement invalidates pending reads and decodes.
+  function imageImportTarget(){
+    return {tabId:activeTabId,scene:items,generation:workspaceGeneration,inputEpoch:editorInputEpoch};
+  }
+  function imageImportCurrent({tabId,scene,generation,inputEpoch}){
+    return !runPreview && workspaceStorage.writable && inputEpoch===editorInputEpoch &&
+      generation===workspaceGeneration && scene===(tabId===activeTabId?items:tabDocuments.get(tabId)?.items);
+  }
+  function importImage(srcURL, place, request=imageImportTarget()){
+    if(!imageImportCurrent(request))return;
     if(imageDataBytes(srcURL)>MAX_IMAGE_BYTES){toast('That image exceeds the 16 MiB limit');return;}
-    const generation=workspaceGeneration,inputEpoch=editorInputEpoch;
+    const {tabId}=request;
     const probe = new Image();
     probe.onload = ()=>{
-      if(runPreview || inputEpoch!==editorInputEpoch || !workspaceStorage.writable || generation!==workspaceGeneration || !tabs.some(t=>t.id===tabId)) return;
+      if(!imageImportCurrent(request))return;
+      // Reserve the last slot for a new label currently being typed.
+      if(!canAddItems(tabId===activeTabId && textDraft?2:1,request.scene))return;
       const maxDim = 1800;                       // cap stored resolution to keep storage sane
       let nw = probe.naturalWidth, nh = probe.naturalHeight, src = srcURL;
       if(!nw || !nh || nw*nh>40000000){toast('That image exceeds the 40 megapixel limit');return;}
@@ -12232,17 +12285,16 @@ safe-buffer/index.js:
       render();
       toast('Image added — drag to move, corner to resize');
     };
-    probe.onerror = ()=>toast('Could not load that image');
+    probe.onerror = ()=>{if(imageImportCurrent(request))toast('Could not load that image');};
     probe.src = srcURL;
   }
-  function readFile(file, place){
-    if(runPreview)return;
+  function readFile(file, place, request=imageImportTarget()){
+    if(!imageImportCurrent(request))return;
     if(!file || file.type.indexOf('image')!==0){ toast('That file is not an image'); return; }
     if(file.size>MAX_IMAGE_BYTES){toast('That image exceeds the 16 MiB limit');return;}
     const r = new FileReader();
-    const tabId = activeTabId,generation=workspaceGeneration,inputEpoch=editorInputEpoch;
-    r.onload = ()=>{if(!runPreview && inputEpoch===editorInputEpoch && workspaceStorage.writable && generation===workspaceGeneration)importImage(r.result, place, tabId);};
-    r.onerror = ()=>toast('Could not read that file');
+    r.onload = ()=>importImage(r.result, place, request);
+    r.onerror = ()=>{if(imageImportCurrent(request))toast('Could not read that file');};
     r.readAsDataURL(file);
   }
 
@@ -12530,6 +12582,7 @@ safe-buffer/index.js:
   }
   function duplicateSelection(){
     if(ui.tool!=='select' || !selection.length) return;
+    if(!canAddItems(selection.length))return;
     const idxs = selection.slice().sort((a,b)=>a-b);
     beginHistory();
     // Copies made while browsing a group join it (clonesOf). Inside a ROTATED group that insertion,
@@ -12592,6 +12645,7 @@ safe-buffer/index.js:
     try{ data=JSON.parse(text); }catch(_){ return false; }
     if(!data || data.app!=='SimpleCanvas' || data.kind!=='objects' || !Array.isArray(data.items) ||
        !Number.isInteger(data.version) || data.version<1 || data.version>FORMAT_VERSION) return false;
+    if(!canAddItems(data.items.length))return true;
     let scene;
     try{scene=normalizeScene(data.items,data.assets,data.version,data.datasets);
       if(!scene.items.length) return false;
@@ -12653,6 +12707,8 @@ safe-buffer/index.js:
   // A transfer validates the complete resulting scene before adopting anything. History owns
   // prior immutable table revisions; imports never overwrite a different current table.
   function adoptDatasetAssets(list,pool={},baseItems=items){
+    // All multi-object insertions pass here before either asset pool changes.
+    if(baseItems.length+list.length>MAX_ITEMS)throw new Error(ITEM_LIMIT_MESSAGE);
     const copies=clone(list),incoming=normalizeDatasets(datasetsUsedBy(copies,pool));
     validateDatasetReferences(copies,incoming);
     const merged={...datasets},ids=new Map(),owned=copiedDatasetOwners(copies),used=datasetsUsedBy(baseItems,datasets);
@@ -15764,6 +15820,15 @@ safe-buffer/index.js:
     toast('Workspace saved to file');
     return true;
   }
+  // Replacement must never turn a damaged sketch into an apparently successful
+  // empty or partial import. Intentionally empty drawings are valid.
+  function readFileScene(list,assets,version,datasets){
+    if(list.length>MAX_ITEMS)throw new Error(ITEM_LIMIT_MESSAGE);
+    const scene=normalizeScene(list,assets,version,datasets);
+    if(list.length && !scene.items.length)throw new Error('No readable objects in that file');
+    if(scene.dropped || scene.ungrouped)throw new Error('Cannot open this file without losing objects. Check the original file and try again.');
+    return scene;
+  }
   // Reads either file shape (a single sketch, or a whole workspace) into one normalized list of
   // {name, items, assets, ui} entries — shared by "Open Workspace…" (replaces every open tab) and
   // "Import sketch…" (replaces the active tab), which differ only in what they DO with this list, not in how
@@ -15779,7 +15844,7 @@ safe-buffer/index.js:
         const id=validWorkspaceSketchId(rt.id)?rt.id:newTabId();
         if(ids.has(id))throw new Error('The file contains duplicate sketch IDs');
         ids.add(id);
-        const scene = normalizeScene(restored[index], rt.assets, data.version, rt.datasets);
+        const scene = readFileScene(restored[index], rt.assets, data.version, rt.datasets);
         normalized.push({ id,name: normalizedSketchName(rt.name,'Sketch ' + (normalized.length+1)),
                            items: scene.items, assets: scene.assets, datasets:scene.datasets, ui: normalizeUi(rt.ui),
                            ...(credentials.some(value=>value.sketchId===id)?{integrationCredentials:credentials.filter(value=>value.sketchId===id)}:{}) });
@@ -15787,7 +15852,7 @@ safe-buffer/index.js:
       return { entries: normalized, activeIndex: data.activeIndex };
     }
     if(data && data.app === 'SimpleCanvas' && Array.isArray(data.items)){
-      const scene = normalizeScene(unpackSmartScriptLists([data.items],data.scripts)[0], data.assets, data.version, data.datasets);
+      const scene = readFileScene(unpackSmartScriptLists([data.items],data.scripts)[0], data.assets, data.version, data.datasets);
       return { entries: [{ id:validWorkspaceSketchId(data.sketchId)?data.sketchId:newTabId(),name:null, items:scene.items, assets:scene.assets, datasets:scene.datasets, ui:null,
         ...(credentials.length?{integrationCredentials:credentials}:{}) }], activeIndex: 0 };
     }
@@ -15865,23 +15930,18 @@ safe-buffer/index.js:
       if(data && typeof data.version === 'number' && data.version > FORMAT_VERSION &&
          !confirm('This file was saved by a newer version ('+data.version+'). Open it anyway?')) return;
 
-      if(data && data.app === 'SimpleCanvasWorkspace' && Array.isArray(data.tabs)){
-        let parsed;try{parsed = parseFileAsTabs(data);}catch(error){toast(error.message);return;}
-        if(!parsed || !parsed.entries.length){ toast('No readable tabs in that file'); return; }
+      let parsed;try{parsed=parseFileAsTabs(data);}catch(error){toast(error.message);return;}
+      if(!parsed){toast('That is not a Paperwire file');return;}
+      if(!parsed.entries.length){toast('No readable tabs in that file');return;}
+      let chosen=parsed.entries[0];
+      if(data.app==='SimpleCanvasWorkspace'){
         // Always shown, even for a single-entry workspace file (a toast alone wasn't noticeable enough
         // to flag "you opened a workspace file, not a plain sketch" -- the dialog, even with only one
         // option, makes that unambiguous).
-        const chosen = await askTabPicker(parsed.entries);   // null if cancelled
+        chosen = await askTabPicker(parsed.entries);   // null if cancelled
         if(!chosen || !current()) return;
-        applySketchToActiveTab(chosen.items, chosen.assets, targetTabId, chosen.datasets,chosen.id,chosen.integrationCredentials);
-        return;
       }
-      if(!data || data.app !== 'SimpleCanvas' || !Array.isArray(data.items)){
-        toast('That is not a Paperwire file'); return;
-      }
-      let scene,credentials;try{scene = normalizeScene(unpackSmartScriptLists([data.items],data.scripts)[0], data.assets, data.version, data.datasets);credentials=normalizeIntegrationCredentialArtifact(data.integrationCredentials);}catch(error){toast(error.message);return;}
-      if(!scene.items.length && data.items.length){ toast('No readable objects in that file'); return; }
-      applySketchToActiveTab(scene.items, scene.assets, targetTabId, scene.datasets,data.sketchId,credentials);
+      applySketchToActiveTab(chosen.items,chosen.assets,targetTabId,chosen.datasets,chosen.id,chosen.integrationCredentials);
     };
     r.onerror = ()=>toast('Could not read that file');
     r.readAsText(file);
@@ -15891,6 +15951,7 @@ safe-buffer/index.js:
   // creates or removes a tab (an empty active tab needs no confirm — nothing to lose).
   function applySketchToActiveTab(newItems, newAssets, targetTabId=activeTabId, newDatasets={},sourceSketchId=null,integrationCredentials=[]){
     if(!sketchImportTargetCurrent(targetTabId)) return;
+    if(textInput.style.display==='block')commitText();
     if(items.length && !confirm('Replace the current sketch with the imported file?')) return;
     if(!sketchImportTargetCurrent(targetTabId)) return;
     let adopted,adoptedCredentials;try{
@@ -26415,12 +26476,20 @@ safe-buffer/index.js:
 
   // image insert / paste / drop
   const fileInput = document.getElementById('fileInput');
-  document.getElementById('insertImg').addEventListener('click', ()=>fileInput.click());
-  fileInput.addEventListener('change', e=>{ if(e.target.files[0]) readFile(e.target.files[0]); e.target.value=''; });
+  let pendingImageTarget;
+  document.getElementById('insertImg').addEventListener('click', ()=>{
+    pendingImageTarget=imageImportTarget();fileInput.click();
+  });
+  fileInput.addEventListener('cancel',()=>{pendingImageTarget=undefined;});
+  fileInput.addEventListener('change', e=>{
+    const request=pendingImageTarget;pendingImageTarget=undefined;
+    if(e.target.files[0])readFile(e.target.files[0],undefined,request);
+    e.target.value='';
+  });
 
   window.addEventListener('paste', e=>{
     if(!appStarted || runPreview) return;
-    if(textInput.style.display==='block') return;     // let the text editor handle pastes
+    if(isTextTarget(e.target) || textInput.style.display==='block')return;
     if(hasActivePointerGesture()){e.preventDefault();return;}
     const text=e.clipboardData && e.clipboardData.getData('text/plain');
     if(text && pasteObjectPayload(text)){ e.preventDefault(); return; }

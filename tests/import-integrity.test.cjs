@@ -96,12 +96,52 @@ test('import normalization rejects extreme positions and extents without overflo
   assert.equal(result.boundary.w,1000000);assert.equal(result.boundary.h,-1000000);
 }));
 
-test('a file containing only overflowed geometry leaves the current drawing and history intact',async()=>app(async({page,run,dialogs})=>{
-  await run(`items=[${JSON.stringify(rect('keep'))}];save();`);const before=await snapshot(run);
-  const data={...incoming,items:[{...rect('extreme'),x:1e308}]};
-  await run(`importProject(new File([${JSON.stringify(JSON.stringify(data))}],'extreme.json'))`);
-  await page.waitForFunction(()=>document.querySelector('#toast').textContent==='No readable objects in that file');
-  assert.deepEqual(await snapshot(run),before);assert.deepEqual(dialogs,[]);
+test('damaged sketches and workspaces cannot replace work or clear history through either open path',async()=>app(async({page,run,dialogs})=>{
+  await twoTabs(run);
+  await run("setTool('select');selection=[0];duplicateSelection()");
+  const before=await snapshot(run),invalid={...rect('extreme'),x:1e308};
+  for(const action of ['importProject','openWorkspaceFile']){
+    for(const items of [[invalid],[rect('good'),invalid]]){
+      for(const data of [{...incoming,items},{app:'SimpleCanvasWorkspace',version:6,tabs:[{items:[]},{items}]}]){
+        await run(`toastEl.textContent='';${action}(new File([${JSON.stringify(JSON.stringify(data))}],'damaged.json'))`);
+        await page.waitForFunction(()=>/No readable objects|without losing objects/.test(document.querySelector('#toast').textContent));
+        assert.deepEqual(await snapshot(run),before);
+        assert.deepEqual(dialogs,[],'invalid data must fail before asking to replace anything');
+      }
+    }
+  }
+  await run(`openWorkspaceFile(new File(['{"app":"SimpleCanvas","version":6,"items":[]}'],'blank.json'))`);
+  await page.waitForFunction(()=>__test.run('tabs.length===1 && !items.length'));
+  assert.equal(dialogs.length,1,'an intentionally empty sketch is a valid replacement');
+}));
+
+test('a same-tab replacement retires both pending image reads and decodes',async()=>app(async({page,run})=>{
+  await run(`
+    const c=document.createElement('canvas');c.width=c.height=20;
+    const src=c.toDataURL();
+    window.FileReader=class extends FileReader{
+      readAsDataURL(){window.finishRead=()=>{Object.defineProperty(this,'result',{value:src});this.onload();};}
+    };
+    window.decodes=[];window.startedDecodes=0;
+    window.Image=class extends Image{
+      set src(value){
+        window.startedDecodes++;
+        const callback=this.onload;
+        this.onload=()=>window.decodes.push(()=>callback.call(this));
+        super.src=value;
+      }
+    };
+    readFile(new File(['fixture'],'pending.png',{type:'image/png'}));
+    importImage(src);
+  `);
+  await page.waitForFunction(()=>window.decodes.length===1);
+  await run(`importProject(new File([${JSON.stringify(JSON.stringify(incoming))}],'new-sketch.json'))`);
+  await page.waitForFunction(()=>__test.run("items[0]?.uid==='incoming'"));
+  const before=await snapshot(run);
+  await page.evaluate(()=>{window.finishRead();window.decodes.shift()();});
+  assert.equal(await page.evaluate(()=>window.startedDecodes),1,'the stale read cannot start a second decode');
+  assert.deepEqual(await snapshot(run),before);
+  assert.deepEqual(await run('Object.keys(assets)'),[]);
 }));
 
 test('huge imported rotations remain finite in selection, SVG, and a saved drawing',async()=>app(async({page,run})=>{

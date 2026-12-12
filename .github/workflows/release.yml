@@ -22,13 +22,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Create GitHub release
+      - name: Publish release or add missing downloads
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
           cp examples/demo-shapes-library.json "$RUNNER_TEMP/shapes-library.json"
-          gh release create "$GITHUB_REF_NAME" README.md index.html examples/settings.example.json "$RUNNER_TEMP/shapes-library.json" \
-            --verify-tag \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes
+          assets=(README.md index.html examples/settings.example.json "$RUNNER_TEMP/shapes-library.json")
+          if existing=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'); then
+            missing=()
+            for file in "${assets[@]}"; do
+              if ! grep -Fxq -- "${file##*/}" <<< "$existing"; then
+                missing+=("$file")
+              fi
+            done
+            if (( ${#missing[@]} )); then
+              gh release upload "$GITHUB_REF_NAME" "${missing[@]}"
+            fi
+          else
+            notes=(--generate-notes)
+            if [[ -f "docs/releases/$GITHUB_REF_NAME.md" ]]; then
+              notes=(--notes-file "docs/releases/$GITHUB_REF_NAME.md")
+            fi
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --title "$GITHUB_REF_NAME" "${notes[@]}"
+          fi

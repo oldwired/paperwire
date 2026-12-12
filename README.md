@@ -96,7 +96,8 @@ Tool shortcuts: **V** Select, **P** Pen, **M** Highlighter, **B** Felt-tip, **E*
 ## Save and reopen
 
 Sketches and tabs are saved automatically as one atomic IndexedDB workspace snapshot and restored
-on the next visit. This storage is local to the browser; downloadable JSON files let you keep a backup
+on the next visit. Autosave includes text and table cells while you type. Finishing an edit still
+creates a single Undo step. Storage is local to the browser. Downloadable JSON files let you keep a backup
 or move your work elsewhere. Sketch/workspace JSON retains placed smart-shape scripts, saved state,
 and connections. A workspace contains all open sketch tabs; it excludes the library, pins, and
 category organization. The library is saved separately in this browser. **Export library…** makes
@@ -139,6 +140,12 @@ just the current drawing.
 
 Closing a tab deletes its contents from the workspace; save a file first if you want to keep it.
 The app asks before closing a tab that contains objects.
+
+Each sketch supports up to 5,000 objects. If an older browser autosave exceeds that limit,
+Paperwire restores all its objects. Move some to another sketch before adding more or saving
+a file for reimport. Opening or importing a file stops before replacing work if a sketch
+exceeds the limit or contains unreadable objects. An intentionally blank sketch is valid.
+Importing a replacement sketch also cancels pending image imports for the previous drawing.
 
 When tabs overflow, arrow buttons scroll the bar and faded edges indicate hidden tabs.
 **All tabs** lists their full names and lets you jump directly to a drawing. With a tab focused,
@@ -794,17 +801,19 @@ accepting the changes.
 
 ### Releases
 
-Push a version tag beginning with `v` followed by a digit, such as `v1.0.0`, to create
-a GitHub release with automatically generated release notes after the Chromium and WebKit suites pass:
+Push a version tag beginning with `v` followed by a digit, such as `v1.0.1`, to create
+a GitHub release after the Chromium and WebKit suites pass. The workflow uses
+`docs/releases/<tag>.md` when present and otherwise generates release notes automatically.
 
 ```sh
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.0.1
+git push origin v1.0.1
 ```
 
 Tag a commit that includes `.github/workflows/release.yml`. Each release attaches
 `README.md`, `index.html`, `settings.example.json`, and the demo library renamed to
-`shapes-library.json`. GitHub also provides
+`shapes-library.json`. If the release already exists, rerunning the job adds missing
+downloads and preserves existing files and release notes. GitHub also provides
 the usual source archives as ZIP and tar.gz downloads. The workflow uses the built-in `GITHUB_TOKEN`;
 no additional secrets or build step are needed.
 
